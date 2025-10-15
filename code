@@ -1,0 +1,122 @@
+import os
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+from dotenv import load_dotenv
+from werkzeug.utils import secure_filename
+
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_community.vectorstores import FAISS
+from langchain_openai import OpenAIEmbeddings, ChatOpenAI
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain.chains import RetrievalQA
+
+# Load environment variables
+load_dotenv()
+
+# Initialize Flask app
+app = Flask(_name_)
+CORS(app)
+
+# Configuration
+DOCUMENTS_DIR = 'uploaded_docs'
+PERMITTED_EXTENSIONS = {'pdf'}
+app.config['UPLOAD_FOLDER'] = DOCUMENTS_DIR
+
+# Global variables
+qa_engine = None
+active_document = None
+
+# Ensure upload directory exists
+os.makedirs(DOCUMENTS_DIR, exist_ok=True)
+
+def is_valid_file(filename):
+    """Validate file extension."""
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in PERMITTED_EXTENSIONS
+
+def setup_rag_pipeline(file_path):
+    """Builds the RAG pipeline using the uploaded PDF."""
+    global qa_engine, active_document
+
+    print(f"Reading file: {file_path}")
+    pdf_loader = PyPDFLoader(file_path)
+    content_pages = pdf_loader.load()
+
+    splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+    document_chunks = splitter.split_documents(content_pages)
+    print(f"Split into {len(document_chunks)} segments.")
+
+    embedder = OpenAIEmbeddings()
+    vector_index = FAISS.from_documents(document_chunks, embedder)
+
+    language_model = ChatOpenAI(model="gpt-3.5-turbo", temperature=0.2)
+    retriever = vector_index.as_retriever()
+
+    qa_engine = RetrievalQA.from_chain_type(
+        llm=language_model,
+        chain_type="stuff",
+        retriever=retriever,
+        return_source_documents=False
+    )
+    active_document = os.path.basename(file_path)
+    print("RAG pipeline initialized.")
+    return True
+
+@app.route('/api/upload-and-ingest', methods=['POST'])
+def handle_upload():
+    """Handles file upload and initializes the RAG system."""
+    global qa_engine
+
+    if 'file' not in request.files:
+        return jsonify({"error": "No file provided in the request"}), 400
+
+    uploaded_file = request.files['file']
+
+    if uploaded_file.filename == '':
+        return jsonify({"error": "No file selected"}), 400
+
+    if uploaded_file and is_valid_file(uploaded_file.filename):
+        safe_name = secure_filename(uploaded_file.filename)
+        destination = os.path.join(app.config['UPLOAD_FOLDER'], safe_name)
+        uploaded_file.save(destination)
+
+        try:
+            setup_rag_pipeline(destination)
+            return jsonify({
+                "message": "Document uploaded and processed successfully.",
+                "document": safe_name
+            }), 200
+        except Exception as err:
+            qa_engine = None
+            return jsonify({"error": f"Failed to process PDF: {str(err)}"}), 500
+
+    return jsonify({"error": "Unsupported file type. Only PDFs are allowed."}), 400
+
+@app.route('/api/search', methods=['GET'])
+def query_document():
+    """Processes user query against the uploaded document."""
+    user_query = request.args.get('query')
+
+    if not user_query:
+        return jsonify({"error": "Missing query parameter"}), 400
+
+    if not qa_engine:
+        return jsonify({"error": "No document loaded. Please upload a PDF first."}), 503
+
+    try:
+        print(f"Executing query: '{user_query}' on document: {active_document}")
+        response = qa_engine.invoke(user_query)
+        answer = response.get('result', "No answer could be generated.")
+
+        return jsonify({
+            "query": user_query,
+            "synthesized_answer": answer,
+            "source_document": active_document
+        })
+
+    except Exception as err:
+        print(f"Query processing error: {err}")
+        return jsonify({"error": f"Query failed: {str(err)}"}), 500
+
+if _name_ == '_main_':
+    print("Starting server. Awaiting document upload...")
+    app.run(port=5000, debug=True)
